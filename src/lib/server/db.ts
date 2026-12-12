@@ -1,4 +1,5 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -12,8 +13,37 @@ import type {
 	TaskStatus,
 	UpdateTaskInput
 } from '#lib/types.js';
+import { NetlifyPostgresStore } from './postgres.js';
 
-const DEFAULT_DATA_PATH = path.resolve(process.cwd(), 'data', 'taskflow.json');
+export interface TaskFlowRepository {
+	getAllData(): Promise<TaskFlowData>;
+	listProjects(): Promise<Project[]>;
+	createProject(input: CreateProjectInput): Promise<Project>;
+	deleteProject(projectId: string): Promise<boolean>;
+	listTasks(): Promise<Task[]>;
+	createTask(input: CreateTaskInput): Promise<Task>;
+	updateTask(taskId: string, input: UpdateTaskInput): Promise<Task | null>;
+	deleteTask(taskId: string): Promise<boolean>;
+}
+
+function resolveDefaultDataPath(): string {
+	if (process.env.TASKFLOW_DATA_PATH) {
+		return path.resolve(process.env.TASKFLOW_DATA_PATH);
+	}
+	const isServerless =
+		process.env.NETLIFY === 'true' ||
+		Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+		Boolean(process.env.VERCEL);
+
+	if (isServerless) {
+		return path.join(os.tmpdir(), 'taskflow', 'taskflow.json');
+	}
+	return path.resolve(process.cwd(), 'data', 'taskflow.json');
+}
+
+const DEFAULT_DATA_PATH = resolveDefaultDataPath();
+
+const READONLY_FS_CODES = new Set(['EROFS', 'EACCES', 'EPERM']);
 
 function createSeedData(): TaskFlowData {
 	const now = new Date();
@@ -136,6 +166,7 @@ function createSeedData(): TaskFlowData {
 export class TaskFlowStore {
 	private readonly filePath: string;
 	private queue: Promise<unknown> = Promise.resolve();
+	private memoryFallback: TaskFlowData | null = null;
 
 	constructor(filePath: string = DEFAULT_DATA_PATH) {
 		this.filePath = filePath;
@@ -151,6 +182,9 @@ export class TaskFlowStore {
 	}
 
 	private async readRaw(): Promise<TaskFlowData> {
+		if (this.memoryFallback) {
+			return structuredClone(this.memoryFallback);
+		}
 		try {
 			const content = await readFile(this.filePath, 'utf-8');
 			const parsed = JSON.parse(content) as TaskFlowData;
@@ -160,7 +194,7 @@ export class TaskFlowStore {
 			return parsed;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === 'ENOENT') {
+			if (code === 'ENOENT' || (code !== undefined && READONLY_FS_CODES.has(code))) {
 				const seed = createSeedData();
 				await this.writeRaw(seed);
 				return seed;
@@ -170,11 +204,24 @@ export class TaskFlowStore {
 	}
 
 	private async writeRaw(data: TaskFlowData): Promise<void> {
-		const dir = path.dirname(this.filePath);
-		await mkdir(dir, { recursive: true });
-		const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
-		await writeFile(tempPath, JSON.stringify(data, null, 2), 'utf-8');
-		await rename(tempPath, this.filePath);
+		if (this.memoryFallback) {
+			this.memoryFallback = structuredClone(data);
+			return;
+		}
+		try {
+			const dir = path.dirname(this.filePath);
+			await mkdir(dir, { recursive: true });
+			const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
+			await writeFile(tempPath, JSON.stringify(data, null, 2), 'utf-8');
+			await rename(tempPath, this.filePath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== undefined && READONLY_FS_CODES.has(code)) {
+				this.memoryFallback = structuredClone(data);
+				return;
+			}
+			throw error;
+		}
 	}
 
 	async getAllData(): Promise<TaskFlowData> {
@@ -316,4 +363,20 @@ export class TaskFlowStore {
 	}
 }
 
-export const db = new TaskFlowStore();
+const fileStore = new TaskFlowStore();
+const postgresStore = new NetlifyPostgresStore();
+
+function getActiveStore(): TaskFlowRepository {
+	return process.env.NETLIFY_DB_URL ? postgresStore : fileStore;
+}
+
+export const db: TaskFlowRepository = {
+	getAllData: () => getActiveStore().getAllData(),
+	listProjects: () => getActiveStore().listProjects(),
+	createProject: (input) => getActiveStore().createProject(input),
+	deleteProject: (projectId) => getActiveStore().deleteProject(projectId),
+	listTasks: () => getActiveStore().listTasks(),
+	createTask: (input) => getActiveStore().createTask(input),
+	updateTask: (taskId, input) => getActiveStore().updateTask(taskId, input),
+	deleteTask: (taskId) => getActiveStore().deleteTask(taskId)
+};
